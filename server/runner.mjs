@@ -416,15 +416,64 @@ async function executeCode({ language, code, test_cases = [], custom_input = nul
   }
 }
 
-function resolveAgentTarget(req) {
-  const overrideUrl = req.headers['x-agent-url']
+function resolveAgentTarget(req, urlObj = null) {
+  const queryUrl = urlObj ? urlObj.searchParams.get('agent_url') : null
+  const overrideUrl = req.headers['x-agent-url'] || queryUrl
   const baseUrl =
     typeof overrideUrl === 'string' && /^https?:\/\/.+/.test(overrideUrl.trim())
       ? overrideUrl.trim().replace(/\/+$/, '')
       : DEFAULT_AGENT_URL
-  const overrideToken = req.headers['x-agent-token']
+  const queryToken = urlObj ? urlObj.searchParams.get('agent_token') : null
+  const overrideToken = req.headers['x-agent-token'] || queryToken
   const token = typeof overrideToken === 'string' && overrideToken.trim() ? overrideToken.trim() : DEFAULT_INTERNAL_TOKEN
   return { baseUrl, token }
+}
+
+async function proxyStreamToAgent(req, res, urlObj, upstreamPath) {
+  const { baseUrl, token } = resolveAgentTarget(req, urlObj)
+  const replay = urlObj.searchParams.get('replay') || '60'
+  const target = `${baseUrl}${upstreamPath}?replay=${encodeURIComponent(replay)}`
+  const headers = { Accept: 'text/event-stream' }
+  if (token) headers['X-Internal-Token'] = token
+
+  const ac = new AbortController()
+  req.on('close', () => ac.abort())
+
+  try {
+    const upstream = await fetch(target, {
+      method: 'GET',
+      headers,
+      signal: ac.signal,
+    })
+    if (!upstream.ok || !upstream.body) {
+      const text = await upstream.text().catch(() => '')
+      return sendJson(res, upstream.status || 502, {
+        detail: text || `实时日志流连接失败 (HTTP ${upstream.status})`,
+      })
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+    const reader = upstream.body.getReader()
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      res.write(Buffer.from(value))
+    }
+    res.end()
+  } catch (err) {
+    if (ac.signal.aborted) return
+    if (!res.headersSent) {
+      sendJson(res, 502, {
+        detail: `无法连接 AI Agent 实时日志流 (${target}): ${err.message}`,
+      })
+    } else {
+      res.end()
+    }
+  }
 }
 
 async function proxyToAgent(req, res, upstreamPath, method = 'POST') {
@@ -457,6 +506,7 @@ async function proxyToAgent(req, res, upstreamPath, method = 'POST') {
       'x-langsmith-run-id',
       'x-assistant-cache',
       'x-assistant-degraded',
+      'x-agent-trace-req',
       'retry-after',
     ]) {
       const val = upstream.headers.get(h)
@@ -513,6 +563,18 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/agent/tutoring/chat') {
       return await proxyToAgent(req, res, '/api/v1/tutoring/chat', 'POST')
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/agent/logs') {
+      return await proxyToAgent(req, res, '/api/v1/observability/logs', 'GET')
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/agent/logs/clear') {
+      return await proxyToAgent(req, res, '/api/v1/observability/logs/clear', 'POST')
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/agent/logs/stream') {
+      return await proxyStreamToAgent(req, res, url, '/api/v1/observability/logs/stream')
     }
 
     sendJson(res, 404, { detail: 'Not Found' })

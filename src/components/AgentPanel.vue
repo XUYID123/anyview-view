@@ -18,6 +18,10 @@ const props = defineProps({
   deliveryMode: { type: String, default: 'queue' },
   includeCode: { type: Boolean, default: true },
   includeError: { type: Boolean, default: true },
+  liveLogs: { type: Array, default: () => [] },
+  liveStreamConnected: { type: Boolean, default: false },
+  liveLogFile: { type: String, default: '' },
+  latestActiveStep: { type: Object, default: null },
 })
 
 const emit = defineEmits([
@@ -29,10 +33,55 @@ const emit = defineEmits([
   'reset-diagnosis-session',
   'send-chat',
   'clear-chat',
+  'clear-logs',
 ])
 
 const draftQuestion = ref('')
 const chatScrollRef = ref(null)
+const logScrollRef = ref(null)
+
+function stepIcon(phase) {
+  if (phase === 'start') return '▶'
+  if (phase === 'end') return '✔'
+  if (phase === 'error') return '✖'
+  return '⚡'
+}
+
+function stepPhaseClass(phase) {
+  if (phase === 'start') return 'step-start'
+  if (phase === 'end') return 'step-end'
+  if (phase === 'error') return 'step-error'
+  return 'step-event'
+}
+
+const STEP_CN_LABELS = {
+  'tutoring.prepare': '准备上下文与错因分级',
+  'tutoring.initial_rag': '初检混合 RAG (adaptive)',
+  'tutoring.diagnose': 'DeepSeek 诊断推理',
+  'tutoring.retrieve_more': '按需补检 RAG (corrective)',
+  'tutoring.render': '防泄题校验与引导渲染',
+  'tutoring.remember': '持久化会话记忆',
+  'tutoring.assistant.l1_route': 'L1 确定性门控与快路径',
+  'tutoring.assistant.l2_route': 'L2 意图识别路由',
+  'tutoring.assistant.retrieve': '混合知识库检索 (RAG)',
+  'tutoring.assistant.generate': '受控答疑生成与防泄题清洗',
+  'tutoring.assistant.remember': '写入多轮对话记忆',
+  'tutoring.search_knowledge': '知识库快照检索与核验',
+  'knowledge.search': 'Chroma 向量 + BM25 混合召回',
+  'model.tutoring_diagnose': '调用 DeepSeek 诊断模型',
+  'model.classify_chat_intent': '调用 DeepSeek 意图路由模型',
+  'model.chat_assistant': '调用 DeepSeek 问答生成模型',
+}
+
+function friendlyStepLabel(step) {
+  if (!step) return ''
+  const cn = STEP_CN_LABELS[step.name]
+  const base = cn ? `${cn} (${step.name})` : `${step.kind}: ${step.name}`
+  if (step.phase === 'start') return `正在执行 → ${base}`
+  if (step.phase === 'end') return `已完成 → ${base}${step.duration_ms != null ? ` (${step.duration_ms}ms)` : ''}`
+  if (step.phase === 'error') return `执行异常 → ${base}`
+  return `决策事件 → ${base} [${step.phase}]`
+}
 
 const QUICK_PROMPTS = [
   { label: '拆解题意与边界', text: '帮我拆解一下这道题的题意和容易遗漏的边界条件？' },
@@ -82,6 +131,17 @@ watch(
     }
   },
 )
+
+watch(
+  () => [props.liveLogs.length, props.activeTab],
+  async () => {
+    if (props.activeTab !== 'logs') return
+    await nextTick()
+    if (logScrollRef.value) {
+      logScrollRef.value.scrollTop = logScrollRef.value.scrollHeight
+    }
+  },
+)
 </script>
 
 <template>
@@ -104,6 +164,15 @@ watch(
         >
           主动问答
         </button>
+        <button
+          id="tab-agent-logs"
+          type="button"
+          :class="{ active: activeTab === 'logs' }"
+          @click="emit('update:activeTab', 'logs')"
+        >
+          <span class="live-dot-inline" :class="{ online: liveStreamConnected }" />
+          实时日志
+        </button>
       </div>
 
       <button
@@ -117,13 +186,22 @@ watch(
         新会话
       </button>
       <button
-        v-else
+        v-else-if="activeTab === 'chat'"
         id="btn-clear-chat"
         class="btn btn-ghost btn-sm"
         type="button"
         @click="emit('clear-chat')"
       >
         清空对话
+      </button>
+      <button
+        v-else
+        id="btn-clear-logs"
+        class="btn btn-ghost btn-sm"
+        type="button"
+        @click="emit('clear-logs')"
+      >
+        清空日志
       </button>
     </div>
 
@@ -149,8 +227,15 @@ watch(
         <p>点击「提交并 AI 诊断」将先在本地编译运行全部测试点，再将真实沙箱反馈发给 Agent 生成苏格拉底式引导。</p>
       </div>
 
-      <div v-else-if="diagnosing" class="empty-state">
-        正在调用 AI Agent 进行分级诊断（Tier 0/1/2 + 防泄题核验）…
+      <div v-else-if="diagnosing" class="live-step-banner">
+        <div class="live-step-title">
+          <span class="live-pulse" />
+          <span>{{ latestActiveStep ? friendlyStepLabel(latestActiveStep) : '正在进入提交诊断状态机…' }}</span>
+        </div>
+        <div v-if="latestActiveStep?.summary" class="live-step-sub">{{ latestActiveStep.summary }}</div>
+        <button class="btn-link-inline" type="button" @click="emit('update:activeTab', 'logs')">
+          查看完整实时步骤流 →
+        </button>
       </div>
 
       <template v-else-if="diagnosis">
@@ -214,11 +299,9 @@ watch(
     </div>
 
     <!-- Tab 2: Student Assistant Chat -->
-    <div v-else class="chat-pane-layout">
+    <div v-else-if="activeTab === 'chat'" class="chat-pane-layout">
       <div ref="chatScrollRef" class="chat-messages">
-        <div v-if="chatError" class="alert-box">{{ chatError }}</div>
-
-        <div v-if="!chatMessages.length" class="empty-state">
+        <div v-if="!chatMessages.length && !chatError" class="empty-state">
           <strong>主动问答学习助手 (/api/v1/tutoring/chat)</strong>
           <p>支持审题拆解、概念答疑、报错翻译、选中行追问与多轮记忆；考试模式与直接要答案会自动拦截。</p>
         </div>
@@ -276,7 +359,18 @@ watch(
           </template>
         </div>
 
-        <div v-if="chatLoading" class="empty-state" style="padding: 10px">助手思考中…</div>
+        <div v-if="chatLoading" class="live-step-banner">
+          <div class="live-step-title">
+            <span class="live-pulse" />
+            <span>{{ latestActiveStep ? friendlyStepLabel(latestActiveStep) : '正在进入主动问答状态机…' }}</span>
+          </div>
+          <div v-if="latestActiveStep?.summary" class="live-step-sub">{{ latestActiveStep.summary }}</div>
+          <button class="btn-link-inline" type="button" @click="emit('update:activeTab', 'logs')">
+            查看完整实时步骤流 →
+          </button>
+        </div>
+
+        <div v-if="chatError" class="alert-box">{{ chatError }}</div>
       </div>
 
       <div class="chat-composer">
@@ -346,6 +440,49 @@ watch(
           >
             发送
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Real-time Agent Execution Logs -->
+    <div v-else class="log-pane-layout">
+      <div class="log-statusbar">
+        <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
+          <span class="status-dot" :class="liveStreamConnected ? 'online' : 'offline'" />
+          <span style="font-weight: 600">
+            {{ liveStreamConnected ? 'SSE 实时步骤流已连接' : '日志流重连中…' }}
+          </span>
+        </div>
+        <span class="tag tag-mono">{{ liveLogs.length }} 条事件</span>
+      </div>
+
+      <div v-if="liveLogFile" class="log-filepath" :title="liveLogFile">
+        本地日志文件: {{ liveLogFile }}
+      </div>
+
+      <div ref="logScrollRef" class="log-stream-box">
+        <div v-if="!liveLogs.length" class="empty-state" style="margin: 12px">
+          <strong>暂无实时执行记录</strong>
+          <p>发起一次「提交诊断」或「主动问答」，这里将按毫秒级实时滚动每个 LangGraph 节点、路由决策、RAG 检索与 DeepSeek 调用耗时。</p>
+        </div>
+
+        <div
+          v-for="step in liveLogs"
+          :key="`${step.sequence}-${step.time}`"
+          class="log-row"
+          :class="stepPhaseClass(step.phase)"
+          :style="{ paddingLeft: `${8 + Math.min(step.depth || 0, 5) * 14}px` }"
+        >
+          <span class="log-ts">{{ step.time_short }}</span>
+          <span class="log-req">[{{ step.req_id }}]</span>
+          <span class="log-icon">{{ stepIcon(step.phase) }}</span>
+          <span class="log-kind">{{ step.kind }}</span>
+          <span class="log-name">{{ STEP_CN_LABELS[step.name] ? `${step.name} (${STEP_CN_LABELS[step.name]})` : step.name }}</span>
+          <span v-if="step.phase !== 'start' && step.phase !== 'end' && step.phase !== 'error'" class="log-phase">
+            [{{ step.phase }}]
+          </span>
+          <span v-if="step.duration_ms != null" class="log-dur">{{ step.duration_ms }}ms</span>
+          <div v-if="step.summary" class="log-summary">{{ step.summary }}</div>
         </div>
       </div>
     </div>

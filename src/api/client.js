@@ -67,6 +67,27 @@ export async function requestTutoringChat(payload, config = {}) {
       cache: res.headers.get('x-assistant-cache') || '',
       degraded: res.headers.get('x-assistant-degraded') || '',
       retryAfter: res.headers.get('retry-after') || '',
+      traceReq: res.headers.get('x-agent-trace-req') || '',
     },
   }
+}
+
+export async function clearAgentLogs(config = {}) {
+  const res = await fetch('/api/agent/logs/clear', {
+    method: 'POST',
+    headers: agentHeaders(config),
+    body: '{}',
+  })
+  return res.ok
+}
+
+export function buildAgentLogStreamUrl(config = {}, replay = 80) {
+  const params = new URLSearchParams({ replay: String(replay) })
+  if (config.agentUrl && config.agentUrl.trim()) {
+    params.set('agent_url', config.agentUrl.trim())
+  }
+  if (config.internalToken && config.internalToken.trim()) {
+    params.set('agent_token', config.internalToken.trim())
+  }
+  return `/api/agent/logs/stream?${params.toString()}`
 }

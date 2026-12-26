@@ -1,14 +1,11 @@
 import { spawn } from 'node:child_process'
 
-const IS_WIN = process.platform === 'win32'
-const npmCmd = IS_WIN ? 'npm.cmd' : 'npm'
-
 const runner = spawn(process.execPath, ['server/runner.mjs'], {
   stdio: 'inherit',
   env: process.env,
 })
 
-const vite = spawn(npmCmd, ['run', 'dev:web'], {
+const vite = spawn(process.execPath, ['node_modules/vite/bin/vite.js'], {
   stdio: 'inherit',
   env: process.env,
 })

@@ -1,6 +1,8 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
+  buildAgentLogStreamUrl,
+  clearAgentLogs,
   executeLocalCode,
   fetchAgentHealth,
   fetchRunnerHealth,
@@ -50,6 +52,85 @@ const chatError = ref('')
 const deliveryMode = ref('queue')
 const includeCode = ref(true)
 const includeError = ref(true)
+
+// Live Agent Step Stream state
+const liveLogs = ref([])
+const liveStreamConnected = ref(false)
+const liveLogFile = ref('')
+let logEventSource = null
+let reconnectTimer = null
+
+const latestActiveStep = computed(() => {
+  for (let i = liveLogs.value.length - 1; i >= 0; i--) {
+    const item = liveLogs.value[i]
+    if (item.kind !== 'request') return item
+  }
+  return liveLogs.value[liveLogs.value.length - 1] || null
+})
+
+function formatErrorDetail(detail, fallback) {
+  if (!detail) return fallback
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    return detail.map((d) => `${(d.loc || []).join('.')}: ${d.msg}`).join('; ')
+  }
+  return JSON.stringify(detail)
+}
+
+function connectLogStream() {
+  disconnectLogStream()
+  const url = buildAgentLogStreamUrl(agentConfig, 80)
+  const es = new EventSource(url)
+  logEventSource = es
+
+  es.addEventListener('connected', (ev) => {
+    liveStreamConnected.value = true
+    try {
+      const info = JSON.parse(ev.data)
+      liveLogFile.value = info.log_file || ''
+    } catch {
+      // ignore
+    }
+  })
+
+  es.addEventListener('step', (ev) => {
+    liveStreamConnected.value = true
+    try {
+      const step = JSON.parse(ev.data)
+      if (liveLogs.value.some((x) => x.sequence === step.sequence && x.time === step.time)) return
+      liveLogs.value.push(step)
+      if (liveLogs.value.length > 300) {
+        liveLogs.value.splice(0, liveLogs.value.length - 300)
+      }
+    } catch {
+      // ignore
+    }
+  })
+
+  es.onerror = () => {
+    liveStreamConnected.value = false
+    es.close()
+    if (logEventSource === es) {
+      logEventSource = null
+      clearTimeout(reconnectTimer)
+      reconnectTimer = setTimeout(connectLogStream, 3000)
+    }
+  }
+}
+
+function disconnectLogStream() {
+  clearTimeout(reconnectTimer)
+  if (logEventSource) {
+    logEventSource.close()
+    logEventSource = null
+  }
+  liveStreamConnected.value = false
+}
+
+async function handleClearLiveLogs() {
+  liveLogs.value = []
+  await clearAgentLogs(agentConfig).catch(() => {})
+}
 
 const currentProblem = computed(
   () => PROBLEMS.find((p) => p.exerciseId === selectedExerciseId.value) || PROBLEMS[0],
@@ -120,6 +201,7 @@ function saveSettings() {
   localStorage.setItem('anyview_internal_token', agentConfig.internalToken.trim())
   showSettings.value = false
   refreshHealth()
+  connectLogStream()
 }
 
 async function runCode() {
@@ -201,7 +283,10 @@ async function diagnoseWithResult(execResult = null) {
         diagnosisError.value = `AI 诊断返回状态码 HTTP ${status}（${data.error_type || 'Error'}）。`
       }
     } else {
-      diagnosisError.value = data?.detail || `诊断接口调用失败（HTTP ${status}），请检查 AI Agent 服务是否已启动。`
+      diagnosisError.value = formatErrorDetail(
+        data?.detail,
+        `诊断接口调用失败（HTTP ${status}），请检查 AI Agent 服务是否已启动。`,
+      )
     }
   } catch (err) {
     diagnosisError.value = `无法请求 AI 诊断：${err.message}`
@@ -271,7 +356,10 @@ async function sendChat(questionText) {
         chatError.value = `触发单学生提问频控（HTTP 429），请 ${meta.retryAfter || 10} 秒后再试。`
       }
     } else {
-      chatError.value = data?.detail || `主动问答调用失败（HTTP ${status}），请确认 ai-analysis 服务已启动。`
+      chatError.value = formatErrorDetail(
+        data?.detail,
+        `主动问答调用失败（HTTP ${status}），请确认 ai-analysis 服务已启动。`,
+      )
     }
   } catch (err) {
     chatError.value = `无法请求主动问答：${err.message}`
@@ -288,6 +376,11 @@ function clearChat() {
 
 onMounted(() => {
   refreshHealth()
+  connectLogStream()
+})
+
+onBeforeUnmount(() => {
+  disconnectLogStream()
 })
 </script>
 
@@ -451,10 +544,15 @@ onMounted(() => {
         :chat-loading="chatLoading"
         :chat-messages="chatMessages"
         :chat-error="chatError"
+        :live-logs="liveLogs"
+        :live-stream-connected="liveStreamConnected"
+        :live-log-file="liveLogFile"
+        :latest-active-step="latestActiveStep"
         @diagnose-now="diagnoseWithResult()"
         @reset-diagnosis-session="resetDiagnosisSession"
         @send-chat="sendChat"
         @clear-chat="clearChat"
+        @clear-logs="handleClearLiveLogs"
       />
     </main>
 
